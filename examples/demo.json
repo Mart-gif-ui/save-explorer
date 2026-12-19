@@ -1,0 +1,25 @@
+{
+  "inventory": {
+    "coins": 125,
+    "items": ["Compass", "Lantern", "Map"],
+    "potions": 4
+  },
+  "player": {
+    "experience": 2450,
+    "health": 85,
+    "level": 12,
+    "name": "Mira",
+    "skills": {
+      "navigation": 5,
+      "repair": 3
+    }
+  },
+  "world": {
+    "day": 7,
+    "location": "North Harbor",
+    "quests": {
+      "beacon_lit": true,
+      "bridge_repaired": false
+    }
+  }
+}

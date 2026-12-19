@@ -1,0 +1,42 @@
+# -*- coding: utf-8 -*-
+"""Шаблон плагина Save Explorer.
+
+Скопируйте этот файл в папку plugins/ с именем вида my_engine.py и
+реализуйте методы. Программа автоматически загружает все *.py из папки plugins/.
+"""
+from core.models.save_data import SaveData
+from core.models.tree_node import TreeNode
+from core.parsers.base import BaseEngine
+from core.plugins import register_engine
+
+
+@register_engine("my_engine")
+class MyEngine(BaseEngine):
+    display_name = "Мой движок"
+
+    @classmethod
+    def supported_ext(cls):
+        return [".dat"]
+
+    @classmethod
+    def detect(cls, path: str) -> bool:
+        try:
+            with open(path, "rb") as fh:
+                return fh.read(4) == b"MYF\x00"
+        except OSError:
+            return False
+
+    def open(self, path: str, allow_code: bool = False) -> SaveData:
+        # Пример: один большой бинарный заголовок + словарь переменных.
+        root = TreeNode("Данные", node_type="dir")
+        root.add_child(TreeNode("Пример", 42))
+        data = SaveData(engine=self.engine_name, source_path=path, root=root)
+        data.metadata["hint"] = "Пример плагина"
+        return data
+
+    def save(self, data: SaveData, target: str) -> None:
+        raise NotImplementedError("Реализуйте запись формата")
+
+
+if __name__ == "__main__":  # pragma: no cover
+    print("Это шаблон — переименуйте в *.py и реализуйте формат.")
