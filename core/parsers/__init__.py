@@ -9,6 +9,6 @@ from core.parsers.base import BaseEngine
 from core.parsers import renpy
 
 # isort: split
-from core.parsers import archive, binary, json_db
+from core.parsers import archive, binary, gta_vi, json_db
 
-__all__ = ["BaseEngine", "archive", "binary", "json_db", "renpy"]
+__all__ = ["BaseEngine", "archive", "binary", "gta_vi", "json_db", "renpy"]
