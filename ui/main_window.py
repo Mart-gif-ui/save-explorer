@@ -9,10 +9,11 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtCore import QSize, QStandardPaths, Qt, QTimer
 from PySide6.QtGui import QAction, QCloseEvent
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QFileDialog,
     QHBoxLayout,
     QLabel,
@@ -40,6 +41,7 @@ from ui.load_thread import LoadThread
 from ui.tree_model import TreeModel
 from ui.widgets.diff_widget import DiffDialog
 from ui.widgets.editor_dialog import open_value_edit
+from ui.widgets.gta_slots import SlotDialog, restore_slot_zip, save_slot_zip
 from ui.widgets.hex_view import HexView
 from ui.widgets.signature_dialog import SignatureDialog
 
@@ -93,6 +95,8 @@ class MainWindow(QMainWindow):
         self.data: SaveData | None = None
         self.engine: BaseEngine | None = None
         self._load_thread: LoadThread | None = None
+        self._slots_root: Path | None = None
+        self._previous_widths: list[int] = []
         self._doc_ctx: dict = {}
         self._doc_editable = False
 
@@ -118,9 +122,46 @@ class MainWindow(QMainWindow):
         left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(4, 4, 4, 4)
 
+        self.gta_bar = QWidget()
+        nav = QHBoxLayout(self.gta_bar)
+        nav.setContentsMargins(0, 0, 0, 0)
+        self.gta_section = QComboBox()
+        self.gta_section.setAccessibleName("Раздел GTA VI")
+        self.gta_section.currentTextChanged.connect(self._gta_navigate)
+        self.gta_undo = QPushButton("Отменить правку")
+        self.gta_undo.clicked.connect(self._gta_undo)
+        nav.addWidget(self.gta_section, 1)
+        nav.addWidget(self.gta_undo)
+        left_layout.addWidget(self.gta_bar)
+
+        self.gta_backups = QWidget()
+        backups = QVBoxLayout(self.gta_backups)
+        for action in (self.act_save_copy, self.act_restore):
+            button = QPushButton()
+            action.changed.connect(lambda a=action, b=button: self._sync_action(a, b))
+            button.clicked.connect(action.trigger)
+            backups.addWidget(button)
+        help_text = QLabel("Перед восстановлением программа создаст ZIP отката. "
+                           "Восстановление заменит все версии слота.")
+        help_text.setWordWrap(True)
+        backups.addWidget(help_text)
+        left_layout.addWidget(self.gta_backups)
+
+        self.gta_settings = QWidget()
+        options = QVBoxLayout(self.gta_settings)
+        self.gta_diff = QCheckBox("Показывать сравнение после правки")
+        self.gta_diff.setChecked(True)
+        self.gta_expand = QCheckBox("Раскрывать результаты поиска")
+        self.gta_expand.setChecked(True)
+        self.gta_expand.toggled.connect(lambda _: self._search_timer.start())
+        options.addWidget(QLabel("Настройки GTA VI на время сеанса"))
+        options.addWidget(self.gta_diff)
+        options.addWidget(self.gta_expand)
+        left_layout.addWidget(self.gta_settings)
+
         search_row = QHBoxLayout()
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("Поиск переменной / файла…")
+        self.search_edit.setPlaceholderText("Имя / хеш или value:123")
         self.search_edit.setClearButtonEnabled(True)
         self.filter_only = QCheckBox("Только совпадения")
         search_row.addWidget(self.search_edit, 1)
@@ -180,6 +221,11 @@ class MainWindow(QMainWindow):
         self.act_open.setShortcut("Ctrl+O")
         self.act_open.triggered.connect(self._open_file)
 
+        self.act_slots = QAction("Слоты GTA VI…", self)
+        self.act_slots.setToolTip("Слоты GTA VI и резервное копирование (Ctrl+Shift+G)")
+        self.act_slots.setShortcut("Ctrl+Shift+G")
+        self.act_slots.triggered.connect(self._browse_slots)
+
         self.act_save = QAction(icon(QStyle.SP_DialogSaveButton), "Сохранить", self)
         self.act_save.setShortcut("Ctrl+S")
         self.act_save.triggered.connect(self._save)
@@ -212,7 +258,7 @@ class MainWindow(QMainWindow):
         self.act_about = QAction(icon(QStyle.SP_MessageBoxInformation), "О программе", self)
         self.act_about.triggered.connect(self._about)
 
-        for act in (self.act_open, self.act_save, self.act_save_copy, self.act_restore,
+        for act in (self.act_open, self.act_slots, self.act_save, self.act_save_copy, self.act_restore,
                     self.act_signatures, self.act_export, self.act_import,
                     self.act_plugin_template, self.act_about):
             tb.addAction(act)
@@ -226,6 +272,7 @@ class MainWindow(QMainWindow):
     def _build_menus(self) -> None:
         file_menu = self.menuBar().addMenu("&Файл")
         file_menu.addAction(self.act_open)
+        file_menu.addAction(self.act_slots)
         file_menu.addAction(self.act_save)
         file_menu.addAction(self.act_save_copy)
         file_menu.addAction(self.act_restore)
@@ -331,8 +378,52 @@ class MainWindow(QMainWindow):
 
     # ================================================================== state
 
+    @staticmethod
+    def _sync_action(action, button):
+        button.setText(action.text())
+        button.setEnabled(action.isEnabled())
+
+    def _gta_navigate(self, name):
+        if not name or not self.data or self.data.engine != "gta_vi":
+            return
+        self.gta_settings.setVisible(name == "Настройки")
+        self.gta_backups.setVisible(name == "Резервные копии")
+        page = self.data.metadata.get("pages", {}).get(name, self.data.root)
+        self.model.set_root(page)
+        self.search_edit.clear()
+        self._search_timer.stop()
+        self.model.set_filter("")
+        if page is not self.data.root and name not in ("Статистика", "Расширенный редактор хешей"):
+            self.tree.expandToDepth(0)
+        self.tabs.setCurrentIndex(0)
+        self._select_first()
+
+    def _gta_undo(self):
+        if self.data and self.data.engine == "gta_vi" and self.engine.undo(self.data):
+            self._refresh_tree()
+            self._on_selection(self.tree.currentIndex(), None)
+            self._gta_status()
+            self.status.showMessage("Последняя правка и все связанные значения отменены.", 5000)
+
+    def _gta_status(self):
+        slot = self.data.metadata["slot"]
+        self.gta_undo.setEnabled(bool(self.data.metadata.get("history")))
+        suffix = " *" if self.data.dirty else ""
+        self.setWindowTitle(f"Save Explorer — {slot.code} · {slot.title}{suffix}")
+
     def _reset_state(self) -> None:
+        self.gta_bar.hide()
+        self.gta_backups.hide()
+        self.gta_settings.hide()
+        self.gta_section.clear()
         if self.data is not None:
+            if self.data.engine == "gta_vi":
+                self.filter_only.setChecked(self._previous_filter)
+                self.search_edit.clear()
+                self._search_timer.stop()
+                self.model.set_filter("")
+                for column, width in enumerate(self._previous_widths):
+                    self.tree.setColumnWidth(column, width)
             for key in ("zip_obj", "conn"):
                 resource = self.data.metadata.get(key)
                 if resource is not None:
@@ -367,10 +458,20 @@ class MainWindow(QMainWindow):
 
     # ================================================================== открытие
 
+    def _browse_slots(self) -> None:
+        dialog = SlotDialog(self, self._slots_root)
+        accepted = dialog.exec()
+        self._slots_root = dialog.root
+        selected = dialog.selected
+        dialog.deleteLater()
+        if accepted and selected:
+            self._open_path(str(selected.path))
+
     def _open_file(self) -> None:
         filters = (
             "Все движки (*.save *.sav *.json *.db *.sqlite *.sqlite3 *.db3 *.zip *.7z "
-            "*.dat *.pak *.bin *.cfg *.ini);;"
+            "*.dat *.pak *.bin *.cfg *.ini *.asav 0);;"
+            "Слот GTA VI (0 *.asav);;"
             "Файлы сохранений (*.save *.sav);;"
             "Архивы (*.zip *.7z);;"
             "Базы данных (*.db *.sqlite *.sqlite3 *.db3);;"
@@ -395,6 +496,9 @@ class MainWindow(QMainWindow):
         return answer == QMessageBox.Discard or (answer == QMessageBox.Save and self._save())
 
     def _open_path(self, path: str, *, restoring: bool = False) -> None:
+        if self._load_thread is not None and self._load_thread.isRunning():
+            self.status.showMessage("Дождитесь окончания предыдущей загрузки.", 5000)
+            return
         if not restoring and not self._can_leave():
             return
         try:
@@ -428,7 +532,7 @@ class MainWindow(QMainWindow):
             return
 
         size = os.path.getsize(path)
-        if size >= LARGE_FILE:
+        if size >= LARGE_FILE or (engine.engine_name == "gta_vi" and size >= 64 * 1024):
             self._open_async(engine, path, allow_code)
         else:
             try:
@@ -479,12 +583,33 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"Save Explorer — {os.path.basename(data.source_path)}")
 
         editable = engine.editable
+        slot = data.metadata.get("slot") if engine.engine_name == "gta_vi" else None
         self.act_save.setEnabled(editable)
-        self.act_save_copy.setEnabled(True)
-        self.act_restore.setEnabled(True)
+        self.act_save.setText("Сохранить отредактированную копию…" if slot and editable else "Сохранить")
+        self.act_save_copy.setText("Создать ZIP-копию слота…" if slot else "Сохранить копию")
+        self.act_save_copy.setEnabled(not slot or (slot.folder is not None and not slot.missing))
+        self.act_restore.setText("Восстановить слот из ZIP…" if slot else "Восстановить из копии")
+        self.act_restore.setEnabled(
+            not slot or (self.act_save_copy.isEnabled() and slot.platform != "Неизвестна")
+        )
         self.act_signatures.setEnabled(True)
-        self.act_export.setEnabled(True)
-        self.act_import.setEnabled(editable)
+        self.act_export.setEnabled(not slot)
+        self.act_import.setEnabled(editable and not slot)
+        if slot:
+            self._previous_widths = [self.tree.columnWidth(c) for c in (0, 1)]
+            self._previous_filter = self.filter_only.isChecked()
+            self.filter_only.setChecked(True)
+            self.gta_bar.show()
+            self.gta_section.addItems(list(data.metadata.get("pages", {"Главная панель": data.root})))
+            self.gta_section.addItems(["Резервные копии", "Настройки"])
+            self._gta_status()
+            self.tree.setColumnWidth(0, 360 if editable else 242)
+            self.tree.setColumnWidth(1, 130 if editable else 268)
+            self.setWindowTitle(f"Save Explorer — {slot.code} · {slot.title}")
+            self.tabs.setCurrentIndex(0)
+            self.search_edit.clear()
+            self._search_timer.stop()
+            self.model.set_filter("")
         if engine.engine_name == "binary":
             self.act_plugin_template.setEnabled(True)
 
@@ -496,9 +621,13 @@ class MainWindow(QMainWindow):
         if data.warnings:
             self.status.showMessage(data.warnings[0], 10000)
 
-        self.tree.expandToDepth(1)
+        if not slot:
+            self.tree.expandToDepth(1)
         self._refresh_document_tab(None)
-        if engine.engine_name == "binary" and data.raw:
+        if slot and data.raw:
+            self.hex_view.set_data(data.raw)
+            self.hex_info.setText(f"ASAV · {slot.code} · Исходные байты")
+        elif engine.engine_name == "binary" and data.raw:
             self.hex_view.set_data(data.raw)
             magic = (data.metadata.get("magic") or b"").hex()
             ascii_form = "".join(chr(b) if 32 <= b < 127 else "." for b in (data.metadata.get("magic") or b"")[:16])
@@ -521,7 +650,7 @@ class MainWindow(QMainWindow):
 
     def _refresh_tree(self) -> None:
         current = self._current_node()
-        self.model.layoutChanged.emit()
+        self.model.refresh()
         if current is not None:
             self.tree.setCurrentIndex(self.model.index_from_node(current))
 
@@ -567,6 +696,8 @@ class MainWindow(QMainWindow):
             notes.append(f"показаны первые {len(node.children)} строк из {node.meta.get('total')}")
         if node.meta.get("is_json"):
             notes.append("JSON-файл: значения редактируются в дереве")
+        if node.meta.get("gta_note"):
+            notes.append(node.meta["gta_note"])
         if node.meta.get("read_only_reason"):
             notes.append("только чтение: " + node.meta["read_only_reason"])
         if not editable and not notes:
@@ -580,6 +711,23 @@ class MainWindow(QMainWindow):
         """Наполняет вкладку «JSON / текст»."""
         if self.data is None or self.engine is None:
             self.doc_note.setText("")
+            self.btn_doc_apply.setDisabled(True)
+            return
+
+        if self.engine.engine_name == "gta_vi":
+            self.doc_edit.clear()
+            self.doc_edit.setReadOnly(True)
+            self._doc_editable = False
+            if "asav" in self.data.metadata:
+                self.doc_note.setText(
+                    "Правьте значения в дереве. Повторяющиеся ключи и исходный порядок "
+                    "сохраняются. Для записи выберите «Сохранить отредактированную копию»."
+                )
+                if node is not None and ("gta_offset" in node.meta or "gta_semantic" in node.meta):
+                    self.doc_edit.setPlainText(json_dumps_pretty(node.value))
+            else:
+                self.doc_note.setText(self.data.warnings[0] if self.data.warnings else
+                                      "Метаданные слота доступны на вкладке «Детали».")
             self.btn_doc_apply.setDisabled(True)
             return
 
@@ -681,7 +829,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "JSON", "Сначала примените или отмените изменения в JSON.")
             return
         try:
-            bak = self.data.ensure_bak()
+            bak = (None if self.data.engine == "gta_vi" else self.data.ensure_bak())
         except OSError as exc:
             QMessageBox.critical(self, "Не удалось создать резервную копию", str(exc))
             return
@@ -691,14 +839,23 @@ class MainWindow(QMainWindow):
         before = node.meta.get("orig", node.value)
         applied = self.engine.apply_edit(self.data, node, value)
         if applied:
-            node.meta["after"] = value
+            if self.data.engine != "gta_vi":
+                node.meta["after"] = value
             self._refresh_tree()
             self._on_selection(self.tree.currentIndex(), None)
-            self._mark_dirty()
+            if self.data.engine == "gta_vi":
+                self._gta_status()
+            else:
+                self._mark_dirty()
             self.status.showMessage(
-                f"Значение {node.path_str('/')} обновлено. Резервная копия: {bak}", 6000
+                f"Значение {node.path_str('/')} обновлено. "
+                + (f"Резервная копия: {bak}" if bak else "Исходное сохранение не изменено."), 6000
             )
-            self._show_diff_dialog(before, value, node)
+            if self.data.engine != "gta_vi" or self.gta_diff.isChecked():
+                self._show_diff_dialog(before, value, node)
+        elif self.data.engine == "gta_vi":
+            QMessageBox.warning(self, "Недопустимое значение", self.data.metadata.get(
+                "gta_edit_error", "Сохраните исходный тип значения; числа должны быть конечными."))
 
     def _show_diff_current(self) -> None:
         node = self._current_node()
@@ -786,6 +943,8 @@ class MainWindow(QMainWindow):
             return False
         if self._has_draft() and not self._apply_document():
             return False
+        if self.engine.engine_name == "gta_vi":
+            return self._save_gta_edit()
         if self.engine.engine_name == "renpy":
             resp = QMessageBox.warning(
                 self,
@@ -810,6 +969,28 @@ class MainWindow(QMainWindow):
         self.status.showMessage("Сохранено", 6000)
         return True
 
+    def _save_gta_edit(self) -> bool:
+        slot = self.data.metadata["slot"]
+        zipped = slot.folder is not None
+        folder = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation)
+        name = str(Path(folder) / (f"{slot.code}-edited.zip" if zipped else f"{slot.code}-edited.asav"))
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Сохранить отредактированную копию GTA VI", name,
+            "ZIP (*.zip)" if zipped else "ASAV (*.asav);;Все файлы (*)",
+        )
+        if not path:
+            return False
+        if zipped and not path.lower().endswith(".zip"):
+            path += ".zip"
+        try:
+            self.engine.save(self.data, path)
+        except (ValueError, OSError, RuntimeError) as exc:
+            QMessageBox.critical(self, "Ошибка сохранения GTA VI", str(exc))
+            return False
+        self._gta_status()
+        self.status.showMessage(f"Проверенная копия сохранена: {path}", 8000)
+        return True
+
     def _mark_saved(self) -> None:
         self.data.dirty = False
         if self.model.root_node() is not self.data.root:
@@ -830,6 +1011,11 @@ class MainWindow(QMainWindow):
     def _save_copy(self) -> None:
         if self.data is None or self.engine is None:
             return
+        if self.engine.engine_name == "gta_vi":
+            path = save_slot_zip(self, self.data.metadata["slot"])
+            if path:
+                self.status.showMessage(f"Создана копия слота: {path}", 8000)
+            return
         ext = os.path.splitext(self.data.source_path)[1]
         path, _ = QFileDialog.getSaveFileName(self, "Сохранить копию", "copy" + ext)
         if not path or not self._valid_output(path):
@@ -846,6 +1032,15 @@ class MainWindow(QMainWindow):
 
     def _restore_from_copy(self) -> None:
         if self.data is None:
+            return
+        if self.data.engine == "gta_vi":
+            if not self._can_leave():
+                return
+            restored = restore_slot_zip(self, self.data.metadata["slot"])
+            if restored:
+                if self._slots_root and not self._slots_root.is_dir():
+                    self._slots_root = restored.folder
+                self._open_path(str(restored.path), restoring=True)
             return
         if not self.data.has_bak():
             QMessageBox.information(self, "Нет копии", "Резервная .bak-копия не найдена.")
@@ -917,8 +1112,8 @@ class MainWindow(QMainWindow):
         if self.data is None or self.engine is None:
             QMessageBox.information(self, "Нет файла", "Сначала откройте сохранение.")
             return
-        if not self.engine.editable:
-            QMessageBox.information(self, "Не редактор", "Движок не поддерживает правку.")
+        if not self.engine.editable or self.data.engine == "gta_vi":
+            QMessageBox.information(self, "Импорт", "Импорт состояния для этого формата недоступен.")
             return
         path, _ = QFileDialog.getOpenFileName(self, "Импорт состояния", "", "JSON (*.json)")
         if not path:
@@ -967,8 +1162,14 @@ class MainWindow(QMainWindow):
     def _on_search_changed(self) -> None:
         text = self.search_edit.text()
         self.model.set_filter(text, only_matches=self.filter_only.isChecked())
-        if text:
+        if self.data and self.data.engine == "gta_vi" and not self.gta_expand.isChecked():
+            return
+        if text and self.data and self.data.engine == "gta_vi" and len(text.strip()) < 3:
+            self.tree.expandToDepth(1)
+        elif text and (self.filter_only.isChecked() or self.data is None or self.data.engine != "gta_vi"):
             self.tree.expandAll()
+        elif text:
+            self.tree.expandToDepth(1)
 
     def _create_plugin_template(self) -> None:
         """Создаёт файл-шаблон движка в папке plugins/ (не перезаписывая)."""
@@ -1021,13 +1222,17 @@ class MainWindow(QMainWindow):
             self,
             "О программе",
             "<b>Save Explorer</b> — редактор/просмотрщик файлов сохранений игр.<br><br>"
-            "Движки: Ren'Py (.save), ZIP/7z, JSON, SQLite, бинарный (hex).<br><br>"
+            "Движки: GTA VI (редактор и копии слотов), Ren'Py (.save), ZIP/7z, JSON, SQLite, бинарный (hex).<br><br>"
             "<i>Инструмент предназначен ТОЛЬКО для законного редактирования "
             "собственных сохранений. Не изменяйте файлы чужих игр и не нарушайте "
             "условия лицензий.</i>",
         )
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        if self._load_thread is not None and self._load_thread.isRunning():
+            self.status.showMessage("Загрузка ещё не завершена. Закройте окно после её окончания.", 5000)
+            event.ignore()
+            return
         if not self._can_leave():
             event.ignore()
             return

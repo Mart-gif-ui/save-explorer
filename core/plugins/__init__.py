@@ -22,7 +22,7 @@ from core.plugins.registry import (  # noqa: F401
     register_engine,
 )
 
-_DEFAULT_MODULES = ("renpy", "archive", "json_db", "binary")
+_DEFAULT_MODULES = ("renpy", "archive", "gta_vi", "json_db", "binary")
 
 
 class PluginManager:

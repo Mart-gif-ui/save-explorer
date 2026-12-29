@@ -19,6 +19,7 @@ class TreeModel(QAbstractItemModel):
         self._filter: str = ""
         self._only_matches = True
         self._filter_cache: dict[int, bool] = {}
+        self._visible_cache: dict[int, list[TreeNode]] = {}
 
     # ---------------------------------------------------------------- root
 
@@ -26,7 +27,16 @@ class TreeModel(QAbstractItemModel):
         self.beginResetModel()
         self._root = root
         self._filter_cache.clear()
+        self._visible_cache.clear()
         self.endResetModel()
+
+    def refresh(self) -> None:
+        if self._only_matches and self._filter.startswith("value:"):
+            self.set_filter(self._filter, True)
+            return
+        self._filter_cache.clear()
+        self._visible_cache.clear()
+        self.layoutChanged.emit()
 
     def root_node(self) -> TreeNode | None:
         return self._root
@@ -36,6 +46,7 @@ class TreeModel(QAbstractItemModel):
         self._filter = (text or "").strip().lower()
         self._only_matches = only_matches
         self._filter_cache.clear()
+        self._visible_cache.clear()
         self.endResetModel()
 
     # ---------------------------------------------------------------- helpers
@@ -46,7 +57,7 @@ class TreeModel(QAbstractItemModel):
         return index.internalPointer()
 
     def index_from_node(self, node: TreeNode | None) -> QModelIndex:
-        if node is None or node.parent is None:
+        if node is None or node is self._root or node.parent is None:
             return QModelIndex()
         for row, child in enumerate(self._visible_children(node.parent)):
             if child is node:
@@ -59,7 +70,7 @@ class TreeModel(QAbstractItemModel):
         key = id(node)
         if key in self._filter_cache:
             return self._filter_cache[key]
-        hit = self._filter in node.key.lower()
+        hit = self._is_match(node)
         if not hit:
             for child in node.children:
                 if self._node_visible(child):
@@ -71,9 +82,15 @@ class TreeModel(QAbstractItemModel):
     def _visible_children(self, node: TreeNode) -> list[TreeNode]:
         if not self._filter or not self._only_matches:
             return node.children
-        return [c for c in node.children if self._node_visible(c)]
+        if id(node) not in self._visible_cache:
+            self._visible_cache[id(node)] = [c for c in node.children if self._node_visible(c)]
+        return self._visible_cache[id(node)]
 
     def _is_match(self, node: TreeNode) -> bool:
+        if self._filter.startswith("value:"):
+            query = self._filter[6:].strip()
+            return bool(query and node.node_type in ("value", "cell")
+                        and str(node.value).lower() == query)
         return bool(self._filter and node.key and (self._filter in node.key.lower()))
 
     # ---------------------------------------------------------------- Qt API

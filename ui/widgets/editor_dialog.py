@@ -88,9 +88,14 @@ class ValueEditDialog(QDialog):
         if bak_path:
             bak = QLabel(f"Резервная копия: <span style='color:#8fd3ff'>{bak_path}</span>")
         else:
-            bak = QLabel("Резервная копия отсутствует")
+            bak = QLabel("Исходный файл не изменяется. Результат сохраняется отдельно."
+                         if ("gta_offset" in node.meta or "gta_semantic" in node.meta) else "Резервная копия отсутствует")
         bak.setWordWrap(True)
         layout.addWidget(bak)
+        if node.meta.get("gta_note"):
+            hint = QLabel(node.meta["gta_note"])
+            hint.setWordWrap(True)
+            layout.addWidget(hint)
 
         form = QFormLayout()
         form.addRow("Тип:", QLabel(type_label))

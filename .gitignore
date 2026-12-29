@@ -1,5 +1,6 @@
 # Python, local environments and build output
 .venv/
+.venv312/
 venv/
 __pycache__/
 *.py[cod]
@@ -28,7 +29,12 @@ Thumbs.db
 *.gpg
 
 # Local game data, exports, archives and backups
+saves/
+SARC[0-9][0-9][0-9][0-9]*/
 *.save
+*.asav
+SARC[0-9][0-9][0-9][0-9]-edited*
+*.jsav
 *.sav
 *.dat
 *.pak
